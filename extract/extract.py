@@ -246,6 +246,16 @@ class Extract(ServiceBase):
         gnupg.logger.setLevel("CRITICAL")
         self.identify = forge.get_identify(use_cache=os.environ.get("PRIVILEGED", "false").lower() == "true")
 
+        # Cache config values that are accessed frequently - performance optimization
+        self._heur22_min_overlay_size = self.config.get("heur22_min_overlay_size", 31457280)
+        self._small_size_bypass_drop = self.config.get("small_size_bypass_drop", 10485760)
+        self._max_file_count_bypass_drop = self.config.get("max_file_count_bypass_drop", 5)
+        self._heur22_min_general_bloat_entropy = self.config.get("heur22_min_general_bloat_entropy", 0.2)
+        self._heur22_max_compression_ratio = self.config.get("heur22_max_compression_ratio", 0.1)
+        self._heur16_max_file_count = self.config.get("heur16_max_file_count", 5)
+        self._heur22_min_overlay_entropy = self.config.get("heur22_min_overlay_entropy", 0.5)
+        self._default_pw_list = self.config.get("default_pw_list", [])
+
     def execute(self, request: ServiceRequest):
         result = Result()
         request.result = result
@@ -356,7 +366,7 @@ class Extract(ServiceBase):
         elif request.file_type.startswith("executable/"):
             if request.file_type.startswith("executable/windows") and os.path.getsize(
                 request.file_path
-            ) > self.config.get("heur22_min_overlay_size", 31457280):
+            ) > self._heur22_min_overlay_size:
                 strip_overlay_result = self.strip_overlay(request, request.file_path)
                 if strip_overlay_result:
                     temp_path, overlay_size, entropy = strip_overlay_result
@@ -485,7 +495,7 @@ class Extract(ServiceBase):
                     # Start by stripping the file.
                     file_info = self.identify.fileinfo(file_path, generate_hashes=False)
                     file_size = file_info["size"]
-                    if file_size > self.config.get("heur22_min_overlay_size", 31457280):
+                    if file_size > self._heur22_min_overlay_size:
                         file_path = self.strip_file(request, file_path, child[1])
                         file_size = os.path.getsize(file_path)
 
@@ -501,9 +511,9 @@ class Extract(ServiceBase):
                     link_desc = f"{child[1]} -> {os.readlink(file_path)}"
                     symlinks.append(link_desc)
                 else:
-                    # Start by stripping the file.
+                    # Start by stripping the file - cache size to avoid redundant stat calls
                     file_size = os.path.getsize(file_path)
-                    if file_size > self.config.get("heur22_min_overlay_size", 31457280):
+                    if file_size > self._heur22_min_overlay_size:
                         file_path = self.strip_file(request, file_path, child[1])
                         file_size = os.path.getsize(file_path)
 
@@ -595,8 +605,8 @@ class Extract(ServiceBase):
             section.add_lines(symlinks)
             section.set_heuristic(15)
 
-        big_file = os.path.getsize(request.file_path) > self.config.get("small_size_bypass_drop", 10485760)
-        few_files_extracted = len(extracted_files) <= self.config.get("max_file_count_bypass_drop", 5)
+        big_file = os.path.getsize(request.file_path) > self._small_size_bypass_drop
+        few_files_extracted = len(extracted_files) <= self._max_file_count_bypass_drop
         big_file_with_few_extracted_files_only = big_file and few_files_extracted
 
         if (
@@ -634,7 +644,7 @@ class Extract(ServiceBase):
         elif extracted_file_info["type"] == "document/installer/windows":
             ole = olefile.OleFileIO(file_path)
             for direntry in ole.direntries:
-                if direntry and direntry.size > self.config.get("heur22_min_overlay_size", 31457280):
+                if direntry and direntry.size > self._heur22_min_overlay_size:
                     with tempfile.NamedTemporaryFile(dir=self.working_directory) as tf:
                         tf.write(ole.openstream(direntry.name).read())
                         tf.flush()
@@ -658,7 +668,7 @@ class Extract(ServiceBase):
                     calculator.update(data)
             entropy = calculator.entropy()
 
-            if entropy < self.config.get("heur22_min_general_bloat_entropy", 0.2):
+            if entropy < self._heur22_min_general_bloat_entropy:
                 # Padding detected in a general file, determine byte-padding
                 with open(file_path, "rb") as f:
                     f.seek(-1024, os.SEEK_END)
@@ -689,7 +699,7 @@ class Extract(ServiceBase):
                     f.seek(0)
                     data = f.read(os.path.getsize(file_path) - overlay_size)
 
-                if overlay_size > self.config.get("heur22_min_overlay_size", 31457280):
+                if overlay_size > self._heur22_min_overlay_size:
                     sha256hash = hashlib.sha256(data).hexdigest()
                     file_path = os.path.join(self.working_directory, sha256hash)
                     with open(file_path, "wb") as f:
@@ -738,7 +748,7 @@ class Extract(ServiceBase):
         else:
             passwords = []
 
-        passwords.extend(self.config.get("default_pw_list", []))
+        passwords.extend(self._default_pw_list)
 
         if "email_body" in request.temp_submission_data:
             passwords.extend(request.temp_submission_data["email_body"])
@@ -1812,8 +1822,8 @@ class Extract(ServiceBase):
                             if (
                                 x[2] not in ["0", ""]
                                 and x[3] != ""
-                                and int(x[2]) > self.config.get("heur22_min_overlay_size", 31457280)
-                                and int(x[3]) / int(x[2]) < self.config.get("heur22_max_compression_ratio", 0.1)
+                                and int(x[2]) > self._heur22_min_overlay_size
+                                and int(x[3]) / int(x[2]) < self._heur22_max_compression_ratio
                             ):
                                 very_compressed.append(x)
                         if very_compressed:
@@ -2301,7 +2311,7 @@ class Extract(ServiceBase):
                 for extracted in launchable_extracted:
                     new_section.add_line(extracted["name"])
                     new_section.add_tag("file.name.extracted", extracted["name"])
-                if len(request.extracted) <= self.config.get("heur16_max_file_count", 5) and not request.get_param(
+                if len(request.extracted) <= self._heur16_max_file_count and not request.get_param(
                     "heur_13_16_supression"
                 ):
                     new_section.set_heuristic(16)
@@ -2609,7 +2619,7 @@ class Extract(ServiceBase):
         overlay_offset = binary.get_overlay_data_start_offset() or 0
         file_size = os.path.getsize(file_path)
         overlay_size = file_size - overlay_offset
-        if overlay_offset != 0 and overlay_size >= self.config.get("heur22_min_overlay_size", 31457280):
+        if overlay_offset != 0 and overlay_size >= self._heur22_min_overlay_size:
             calculator = BufferedCalculator()
             with open(file_path, "rb") as f:
                 f.seek(overlay_offset)
@@ -2620,7 +2630,7 @@ class Extract(ServiceBase):
                     calculator.update(data)
             entropy = calculator.entropy()
 
-            if entropy < self.config.get("heur22_min_overlay_entropy", 0.5):
+            if entropy < self._heur22_min_overlay_entropy:
                 with open(file_path, "rb") as f:
                     data = f.read(overlay_offset)
                 sha256hash = hashlib.sha256(data).hexdigest()
